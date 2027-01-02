@@ -2,10 +2,11 @@
 
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
+import ipaddress
 from pathlib import Path
-from urllib.parse import urlparse
 import socket
 import ssl
+from urllib.parse import urljoin, urlparse
 
 import certifi
 import requests
@@ -16,6 +17,9 @@ from pydantic import BaseModel
 app = FastAPI(title="Sentinel")
 
 INDEX_PATH = Path(__file__).resolve().parent / "templates" / "index.html"
+ALLOWED_PORTS = {80, 443}
+MAX_REDIRECTS = 5
+REQUEST_HEADERS = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Sentinel/2.0"}
 
 # Points sum to 100. The grade is this total after the TLS adjustment below.
 HEADER_CHECKS = [
@@ -119,8 +123,11 @@ class ScanRequest(BaseModel):
 
 
 def normalize_url(raw: str) -> tuple[str, str]:
-    """Add https:// when the scheme is missing, and drop any userinfo."""
+    """Add https:// when the scheme is missing, drop userinfo, and restrict ports."""
     text = raw.strip()
+    if not text:
+        raise ValueError("Enter a valid http or https URL.")
+
     if "://" not in text:
         text = "https://" + text
 
@@ -128,6 +135,9 @@ def normalize_url(raw: str) -> tuple[str, str]:
     host = parsed.hostname
     if parsed.scheme not in ("http", "https") or not host:
         raise ValueError("Enter a valid http or https URL.")
+
+    if parsed.port is not None and parsed.port not in ALLOWED_PORTS:
+        raise ValueError("Only standard web ports (80 and 443) are allowed.")
 
     netloc = f"[{host}]" if ":" in host else host
     if parsed.port:
@@ -138,23 +148,75 @@ def normalize_url(raw: str) -> tuple[str, str]:
     return f"{parsed.scheme}://{netloc}{path}{query}", host
 
 
-def check_tls(hostname: str) -> dict:
-    """Open a TLS socket to hostname:443 and read the peer certificate expiry.
+def validate_public_host(hostname: str) -> None:
+    """Resolve hostname and block loopback, private, link-local, and non-global IPs."""
+    lowered = hostname.strip().lower().rstrip(".")
+    if lowered in ("localhost",) or lowered.endswith(".localhost"):
+        raise ValueError("Scanning local or internal addresses is blocked.")
 
-    A verified handshake is required. HTTP-only hosts, timeouts, and invalid
-    certificates are reported as a failed check instead of raising.
-    """
-    # requests verifies with the certifi bundle. The stdlib default on Windows
-    # uses the OS store and can reject a public cert it cannot chain ("unable
-    # to get local issuer"). Use the same bundle so the TLS check matches the fetch.
+    try:
+        addr_info = socket.getaddrinfo(hostname, None, type=socket.SOCK_STREAM)
+    except socket.gaierror as exc:
+        raise LookupError(f"Could not resolve hostname: {hostname}") from exc
+
+    if not addr_info:
+        raise LookupError(f"Could not resolve hostname: {hostname}")
+
+    for _, _, _, _, sockaddr in addr_info:
+        raw_ip = sockaddr[0]
+        # Strip IPv6 zone identifier (e.g., fe80::1%eth0) if present.
+        raw_ip = raw_ip.split("%", 1)[0]
+        ip = ipaddress.ip_address(raw_ip)
+
+        if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+            ip = ip.ipv4_mapped
+
+        if not ip.is_global:
+            raise ValueError("Scanning private, loopback, or reserved IP addresses is blocked.")
+
+
+def fetch_with_safe_redirects(start_url: str) -> requests.Response:
+    """Fetch URL while validating every redirect hop against SSRF rules."""
+    current_url = start_url
+
+    for _ in range(MAX_REDIRECTS + 1):
+        normalized_url, host = normalize_url(current_url)
+        validate_public_host(host)
+
+        response = requests.get(
+            normalized_url,
+            headers=REQUEST_HEADERS,
+            timeout=(5, 10),
+            allow_redirects=False,
+        )
+
+        if response.is_redirect or response.status_code in (301, 302, 303, 307, 308):
+            location = response.headers.get("Location")
+            if not location:
+                return response
+            current_url = urljoin(normalized_url, location)
+            continue
+
+        return response
+
+    raise ValueError(f"Stopped after exceeding {MAX_REDIRECTS} redirects.")
+
+
+def check_tls(hostname: str) -> dict:
+    """Open a TLS socket to hostname:443 and read the peer certificate expiry."""
+    try:
+        validate_public_host(hostname)
+    except ValueError as exc:
+        return _tls_failure("blocked", str(exc))
+    except LookupError as exc:
+        return _tls_failure("unavailable", str(exc))
+
     context = ssl.create_default_context(cafile=certifi.where())
     try:
         with socket.create_connection((hostname, 443), timeout=5) as sock:
             with context.wrap_socket(sock, server_hostname=hostname) as tls_sock:
                 cert = tls_sock.getpeercert()
 
-        # notAfter looks like "Jun 15 12:00:00 2026 GMT". parsedate_to_datetime
-        # handles that form on Windows, where strptime %Z often rejects "GMT".
         expires = parsedate_to_datetime(cert["notAfter"])
         if expires.tzinfo is None:
             expires = expires.replace(tzinfo=timezone.utc)
@@ -240,12 +302,7 @@ def grade_for(score: int) -> str:
 
 
 def apply_tls_to_score(header_score: int, tls: dict) -> int:
-    """Start from the header points (0–100), then fold in the certificate.
-
-    A missing, untrusted, or expired certificate caps the score at 49 so
-    response headers alone cannot pass the audit. A cert inside 30 days
-    costs 10 points; one inside 7 days costs 20.
-    """
+    """Start from the header points (0–100), then fold in the certificate."""
     if not tls["ok"]:
         return min(header_score, 49)
 
@@ -286,13 +343,18 @@ def index() -> HTMLResponse:
 def scan(body: ScanRequest):
     try:
         url, hostname = normalize_url(body.url)
+        validate_public_host(hostname)
     except ValueError as exc:
-        return failure(str(exc), "invalid_url")
+        return failure(str(exc), "blocked_or_invalid", status_code=400)
+    except LookupError as exc:
+        return failure(str(exc), "dns_error", status_code=502)
 
     try:
-        # Follow redirects and send a standard User-Agent so sites don't drop the request.
-        headers = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Sentinel/1.0"}
-        response = requests.get(url, headers=headers, timeout=10, allow_redirects=True)
+        response = fetch_with_safe_redirects(url)
+    except ValueError as exc:
+        return failure(str(exc), "blocked_or_invalid", status_code=400)
+    except LookupError as exc:
+        return failure(str(exc), "dns_error", status_code=502)
     except requests.exceptions.SSLError as exc:
         return fetch_failure(
             url,
@@ -310,7 +372,6 @@ def scan(body: ScanRequest):
     except requests.exceptions.RequestException as exc:
         return fetch_failure(url, hostname, f"Could not reach URL: {exc}", "unreachable")
 
-    # Grade the host that actually sent the headers after redirects.
     final_host = urlparse(response.url).hostname or hostname
     tls = check_tls(final_host)
     findings = audit_headers(response.headers)
